@@ -59,10 +59,97 @@ public class MainActivity extends Activity {
             }
         });
         web.setDownloadListener((url,ua,disposition,mime,length)->{
-            Uri uri=Uri.parse(url); if(!trusted(uri)||!"/admin.php".equals(uri.getPath())||!"inquiries".equals(uri.getQueryParameter("export"))){notice("This download is not supported in the app.");return;}
-            new AlertDialog.Builder(this).setMessage("Open the secure website in your browser to export buyer inquiries? You may need to sign in again.").setNegativeButton("Cancel",null).setPositiveButton("Open",(d,w)->{try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(BASE+"admin.php#inquiries")));}catch(ActivityNotFoundException ex){notice("No browser available.");}}).show();
+            if(!trusted(Uri.parse(url))||!trusted(Uri.parse(web.getUrl()==null?"":web.getUrl()))){
+                notice("Only secure Stylex website downloads are supported.");return;
+            }
+            if(length>MAX_DOWNLOAD){notice("File exceeds the 100 MB download limit.");return;}
+            String name=safeDownloadName(url,disposition,mime);
+            new AlertDialog.Builder(this).setTitle("Download file")
+                .setMessage("Save "+name+" to Downloads? Files may contain private business information.")
+                .setNegativeButton("Cancel",null).setPositiveButton("Download",(d,w)->{
+                    String cookie=CookieManager.getInstance().getCookie(url);
+                    new Thread(()->saveDownload(url,ua,cookie),"stylex-download").start();
+                    notice("Downloading...");
+                }).show();
         });
         if(state==null||web.restoreState(state)==null)go(home);
+    }
+    private static final long MAX_DOWNLOAD=100L*1024*1024;
+    private String safeDownloadName(String url,String disposition,String mime){
+        String name=URLUtil.guessFileName(url,disposition,mime);
+        if(name==null)name="stylex-download";
+        name=name.replaceAll("[\\p{Cntrl}\\\\/:*?\"<>|]","_").trim();
+        while(name.startsWith("."))name=name.substring(1);
+        if(name.isEmpty())name="stylex-download";
+        if(name.length()>140){
+            int dot=name.lastIndexOf('.');
+            String ext=(dot>0&&name.length()-dot<=16)?name.substring(dot):"";
+            name=name.substring(0,140-ext.length())+ext;
+        }
+        return name;
+    }
+    private void downloadNotice(String msg){
+        runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())notice(msg);});
+    }
+    private void saveDownload(String url,String ua,String cookie){
+        android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
+        java.net.HttpURLConnection conn=null;
+        Uri saved=null;
+        try{
+            if(!trusted(Uri.parse(url)))throw new java.io.IOException("Untrusted URL");
+            // Never forward authentication cookies to redirect destinations.
+            conn=(java.net.HttpURLConnection)new java.net.URL(url).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(20000);conn.setReadTimeout(30000);
+            conn.setRequestMethod("GET");conn.setRequestProperty("Accept-Encoding","identity");
+            if(ua!=null&&!ua.isEmpty())conn.setRequestProperty("User-Agent",ua);
+            if(cookie!=null&&!cookie.isEmpty())conn.setRequestProperty("Cookie",cookie);
+            if(conn.getResponseCode()!=200)throw new java.io.IOException("Download failed");
+            String type=conn.getContentType();
+            if(type==null)type="application/octet-stream";
+            type=type.split(";",2)[0].trim().toLowerCase(java.util.Locale.ROOT);
+            String disposition=conn.getHeaderField("Content-Disposition");
+            boolean attachment=disposition!=null&&disposition.trim().toLowerCase(java.util.Locale.ROOT).startsWith("attachment");
+            boolean known=type.equals("application/pdf")||type.equals("application/octet-stream")||
+                type.equals("application/zip")||type.equals("text/csv")||
+                type.equals("application/msword")||type.equals("application/vnd.ms-excel")||
+                type.startsWith("application/vnd.openxmlformats-officedocument.")||
+                type.startsWith("image/")||type.startsWith("video/");
+            if(type.equals("text/html")||type.equals("application/xhtml+xml")||(!attachment&&!known))
+                throw new java.io.IOException("Not a downloadable file");
+            long expected=conn.getContentLengthLong();
+            if(expected>MAX_DOWNLOAD)throw new java.io.IOException("File too large");
+            String name=safeDownloadName(url,disposition,type);
+            if(type.equals("application/octet-stream")){
+                int dot=name.lastIndexOf('.');
+                if(dot>=0){String inferred=MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot+1).toLowerCase(java.util.Locale.ROOT));if(inferred!=null)type=inferred;}
+            }
+            android.content.ContentValues values=new android.content.ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,type);
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS+"/Stylex");
+            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
+            saved=resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values);
+            if(saved==null)throw new java.io.IOException("Cannot create download");
+            long total=0;
+            try(java.io.InputStream in=conn.getInputStream();java.io.OutputStream out=resolver.openOutputStream(saved,"w")){
+                if(out==null)throw new java.io.IOException("Cannot write download");
+                byte[] buffer=new byte[32768];int n;
+                while((n=in.read(buffer))!=-1){
+                    total+=n;if(total>MAX_DOWNLOAD)throw new java.io.IOException("File too large");
+                    out.write(buffer,0,n);
+                }
+            }
+            if(total==0||(expected>=0&&total!=expected))throw new java.io.IOException("Incomplete download");
+            android.content.ContentValues ready=new android.content.ContentValues();
+            ready.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);
+            if(resolver.update(saved,ready,null,null)!=1)throw new java.io.IOException("Cannot publish download");
+            saved=null;
+            downloadNotice("Saved in Downloads/Stylex: "+name);
+        }catch(Exception ex){
+            if(saved!=null)try{resolver.delete(saved,null,null);}catch(Exception ignored){}
+            downloadNotice("Download failed. Sign in again if needed, then retry. Maximum 100 MB.");
+        }finally{if(conn!=null)conn.disconnect();}
     }
     private void add(LinearLayout row,String name,Runnable fn){Button b=new Button(this,null,android.R.attr.borderlessButtonStyle);b.setText(name);b.setAllCaps(false);b.setTextColor(Color.rgb(23,43,61));b.setOnClickListener(v->fn.run());row.addView(b);}
     private void go(String path){web.loadUrl(BASE+path);}
